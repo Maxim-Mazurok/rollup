@@ -16,6 +16,7 @@ import type {
 	SerializablePluginCache,
 	WatchChangeHook
 } from './rollup/types';
+import type { WatchRunSignal } from './rollup/watchRunSignal';
 import { BuildPhase } from './utils/buildPhase';
 import { analyseModuleExecution } from './utils/executionOrder';
 import { LOGLEVEL_WARN } from './utils/logging';
@@ -74,11 +75,14 @@ export default class Graph {
 	private implicitEntryModules: Module[] = [];
 	private modules: Module[] = [];
 	declare private pluginCache?: Record<string, SerializablePluginCache>;
+	private readonly runSignal: WatchRunSignal | null;
 
 	constructor(
 		private readonly options: NormalizedInputOptions,
-		watcher: RollupWatcher | null
+		watcher: RollupWatcher | null,
+		runSignal: WatchRunSignal | null
 	) {
+		this.runSignal = runSignal;
 		if (options.cache !== false) {
 			if (options.cache?.modules) {
 				for (const module of options.cache.modules) this.cachedModules.set(module.id, module);
@@ -107,20 +111,27 @@ export default class Graph {
 	}
 
 	async build(): Promise<void> {
+		this.throwIfAborted();
 		timeStart('generate module graph', 2);
 		await this.generateModuleGraph();
 		timeEnd('generate module graph', 2);
 
 		timeStart('sort and bind modules', 2);
+		this.throwIfAborted();
 		this.phase = BuildPhase.ANALYSE;
 		this.sortModules();
 		timeEnd('sort and bind modules', 2);
 
 		timeStart('mark included statements', 2);
+		this.throwIfAborted();
 		this.includeStatements();
 		timeEnd('mark included statements', 2);
 
 		this.phase = BuildPhase.GENERATE;
+	}
+
+	public throwIfAborted(): void {
+		this.runSignal?.throwIfAborted();
 	}
 
 	getCache(): RollupCache {
@@ -153,6 +164,7 @@ export default class Graph {
 		if (this.entryModules.length === 0) {
 			throw new Error('You must supply options.input to rollup');
 		}
+		this.throwIfAborted();
 		for (const module of this.modulesById.values()) {
 			module.cacheInfoGetters();
 			if (module instanceof Module) {
@@ -165,12 +177,14 @@ export default class Graph {
 
 	private includeStatements(): void {
 		const entryModules = [...this.entryModules, ...this.implicitEntryModules];
+		this.throwIfAborted();
 		for (const module of entryModules) {
 			markModuleAndImpureDependenciesAsExecuted(module);
 		}
 		if (this.options.treeshake) {
 			let treeshakingPass = 1;
 			this.newlyIncludedVariableInits.clear();
+			this.throwIfAborted();
 			do {
 				timeStart(`treeshaking pass ${treeshakingPass}`, 3);
 				this.needsTreeshakingPass = false;

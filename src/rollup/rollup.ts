@@ -37,6 +37,7 @@ import type {
 	RollupOutput,
 	RollupWatcher
 } from './types';
+import type { WatchRunSignal } from './watchRunSignal';
 
 // @ts-expect-error TS2540: the polyfill of `asyncDispose`.
 Symbol.asyncDispose ??= Symbol('Symbol.asyncDispose');
@@ -47,7 +48,8 @@ export default function rollup(rawInputOptions: RollupOptions): Promise<RollupBu
 
 export async function rollupInternal(
 	rawInputOptions: RollupOptions,
-	watcher: RollupWatcher | null
+	watcher: RollupWatcher | null,
+	runSignal?: WatchRunSignal
 ): Promise<RollupBuild> {
 	const { options: inputOptions, unsetOptions: unsetInputOptions } = await getInputOptions(
 		rawInputOptions,
@@ -57,7 +59,7 @@ export async function rollupInternal(
 
 	await initWasm();
 
-	const graph = new Graph(inputOptions, watcher);
+	const graph = new Graph(inputOptions, watcher, runSignal ?? null);
 
 	// remove the cache object from the memory after graph creation (cache is not used anymore)
 	const useCache = rawInputOptions.cache !== false;

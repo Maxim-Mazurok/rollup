@@ -326,6 +326,7 @@ export class PluginDriver {
 		plugin: Plugin,
 		replaceContext?: ReplaceContext | null
 	): Promise<unknown> {
+		this.graph.throwIfAborted();
 		// We always filter for plugins that support the hook before running it
 		const hook = plugin[hookName];
 		const handler = typeof hook === 'object' ? hook.handler : hook;
@@ -360,11 +361,15 @@ export class PluginDriver {
 		let action: [string, string, Parameters<any>] | null = null;
 		return Promise.resolve()
 			.then(() => {
+				this.graph.throwIfAborted();
+			})
+			.then(() => {
 				if (typeof handler !== 'function') {
 					return handler;
 				}
 				// eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
 				const hookResult = (handler as Function).apply(context, parameters);
+				this.graph.throwIfAborted();
 
 				if (!hookResult?.then) {
 					// short circuit for non-thenables and non-Promises
@@ -383,6 +388,7 @@ export class PluginDriver {
 				// doing so would subtly change the defacto async event dispatch order
 				// which at least one test and some plugins in the wild may depend on.
 				return Promise.resolve(hookResult).then(result => {
+					this.graph.throwIfAborted();
 					// action was fulfilled
 					this.unfulfilledActions.delete(action!);
 					return result;
@@ -410,6 +416,7 @@ export class PluginDriver {
 		plugin: Plugin,
 		replaceContext?: ReplaceContext
 	): ReturnType<FunctionPluginHooks[H]> {
+		this.graph.throwIfAborted();
 		const hook = plugin[hookName]!;
 		const handler = typeof hook === 'object' ? hook.handler : hook;
 
@@ -419,6 +426,7 @@ export class PluginDriver {
 		}
 
 		try {
+			this.graph.throwIfAborted();
 			// eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
 			return (handler as Function).apply(context, parameters);
 		} catch (error_: any) {

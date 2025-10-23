@@ -13,6 +13,8 @@ export class WatchEmitter<T extends Record<string, (...parameters: any) => any>>
 	// Will be overwritten by Rollup
 	async close(): Promise<void> {}
 
+	abortCurrentRun(): void {}
+
 	emit<K extends keyof T>(event: K, ...parameters: Parameters<T[K]>): Promise<unknown> {
 		return Promise.all(
 			[...this.getCurrentHandlers(event), ...this.getPersistentHandlers(event)].map(handler =>

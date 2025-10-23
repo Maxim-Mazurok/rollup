@@ -11,6 +11,8 @@ import type {
 	RollupWatcher,
 	WatcherOptions
 } from '../rollup/types';
+import type { WatchRunSignal } from '../rollup/watchRunSignal';
+import { isWatchAbortError, WatchAbortError, WatchRunController } from '../rollup/watchRunSignal';
 import { FileWatcher } from './fileWatcher';
 
 const eventsRewrites: Record<ChangeEvent, Record<ChangeEvent, ChangeEvent | 'buggy' | null>> = {
@@ -31,11 +33,15 @@ const eventsRewrites: Record<ChangeEvent, Record<ChangeEvent, ChangeEvent | 'bug
 	}
 };
 
-class WatchAbortError extends Error {
-	constructor() {
-		super('Watch build aborted due to invalidation');
-		this.name = 'WatchAbortError';
+const WATCH_DEBUG_LOG_PREFIX = '[watch-debug]';
+
+function logWatchDebug(message: string, details?: Record<string, unknown>): void {
+	if (process.env.ROLLUP_WATCH_DEBUG !== 'true') return;
+	if (details) {
+		console.info(`${WATCH_DEBUG_LOG_PREFIX} ${message}`, details);
+		return;
 	}
+	console.info(`${WATCH_DEBUG_LOG_PREFIX} ${message}`);
 }
 
 export class Watcher {
@@ -45,6 +51,7 @@ export class Watcher {
 	private buildTimeout: ReturnType<typeof setTimeout> | null = null;
 	private closed = false;
 	private readonly invalidatedIds = new Map<string, ChangeEvent>();
+	private currentRunController: WatchRunController | null = null;
 	private rerun = false;
 	private running = true;
 	private readonly tasks: Task[];
@@ -54,11 +61,16 @@ export class Watcher {
 		emitter.close = this.close.bind(this);
 		emitter.abortCurrentRun = this.abortCurrentRun.bind(this);
 		this.tasks = optionsList.map(options => new Task(this, options));
+		logWatchDebug('Watcher initialised', {
+			buildDelay: this.buildDelay,
+			configCount: optionsList.length
+		});
 		for (const { watch } of optionsList) {
 			if (watch && typeof watch.buildDelay === 'number') {
 				this.buildDelay = Math.max(this.buildDelay, watch.buildDelay!);
 			}
 		}
+		logWatchDebug('Scheduling initial run');
 		process.nextTick(() => this.run());
 	}
 
@@ -66,6 +78,7 @@ export class Watcher {
 		if (this.closed) return;
 		this.closed = true;
 		if (this.buildTimeout) clearTimeout(this.buildTimeout);
+		this.currentRunController?.abort();
 		for (const task of this.tasks) {
 			task.close();
 		}
@@ -75,13 +88,21 @@ export class Watcher {
 
 	private abortCurrentRun(): void {
 		if (!this.running) return;
+		this.currentRunController?.abort();
 		for (const task of this.tasks) {
 			task.abort();
 		}
 	}
 
-	invalidate(file?: { event: ChangeEvent; id: string }): void {
+	invalidate(
+		file?: { event: ChangeEvent; id: string },
+		options: { immediate?: boolean } = {}
+	): void {
 		if (file) {
+			logWatchDebug('Invalidate called for file change', {
+				event: file.event,
+				id: file.id
+			});
 			const previousEvent = this.invalidatedIds.get(file.id);
 			const event = previousEvent ? eventsRewrites[previousEvent][file.event] : file.event;
 
@@ -96,23 +117,109 @@ export class Watcher {
 		}
 		if (this.running) {
 			this.rerun = true;
+			this.currentRunController?.abort();
+			logWatchDebug('Abort requested during running watcher');
 			return;
 		}
 
 		if (this.buildTimeout) clearTimeout(this.buildTimeout);
+		logWatchDebug('Scheduling delayed invalidation run', {
+			buildDelay: this.buildDelay,
+			immediate: options.immediate === true
+		});
 
-		this.buildTimeout = setTimeout(async () => {
+		if (options.immediate || this.buildDelay === 0) {
+			logWatchDebug('Executing pending invalidations immediately');
+			this.executePendingInvalidations();
+			return;
+		}
+
+		this.buildTimeout = setTimeout(() => {
 			this.buildTimeout = null;
+			logWatchDebug('Executing pending invalidations after delay');
+			this.executePendingInvalidations();
+		}, this.buildDelay);
+	}
+
+	private async run(): Promise<void> {
+		logWatchDebug('Watcher run started');
+		const runController = new WatchRunController();
+		this.currentRunController = runController;
+		this.running = true;
+		let aborted = false;
+
+		await this.emitter.emit('event', {
+			code: 'START'
+		});
+
+		try {
+			for (const task of this.tasks) {
+				logWatchDebug('Running task', {
+					input: task.getInputDescription()
+				});
+				await task.run(runController.signal);
+			}
+		} catch (error: unknown) {
+			if (isWatchAbortError(error)) {
+				logWatchDebug('Watcher run aborted before completion');
+				aborted = true;
+			} else {
+				logWatchDebug('Watcher run failed with error', {
+					error: error instanceof Error ? error.message : String(error)
+				});
+				this.running = false;
+				this.currentRunController = null;
+				throw error;
+			}
+		}
+
+		this.running = false;
+		this.currentRunController = null;
+		logWatchDebug('Watcher run finished', {
+			aborted
+		});
+		await this.emitter.emit('event', {
+			code: 'END'
+		});
+		if (this.rerun) {
+			logWatchDebug('Watcher rerun requested', {
+				aborted
+			});
+			this.rerun = false;
+			this.invalidate(undefined, { immediate: aborted });
+		}
+	}
+
+	private executePendingInvalidations(): void {
+		this.buildTimeout = null;
+		logWatchDebug('Processing pending invalidations', {
+			count: this.invalidatedIds.size
+		});
+		void (async () => {
 			try {
+				const pendingInvalidations = [...this.invalidatedIds];
 				await Promise.all(
-					[...this.invalidatedIds].map(([id, event]) => this.emitter.emit('change', id, { event }))
+					pendingInvalidations.map(([id, event]) => this.emitter.emit('change', id, { event }))
 				);
 				this.invalidatedIds.clear();
+				logWatchDebug('Invalidation processing succeeded');
 				await this.emitter.emit('restart');
 				this.emitter.removeListenersForCurrentRun();
+				logWatchDebug('Triggering watcher run after restart event');
 				this.run();
 			} catch (error: any) {
+				if (isWatchAbortError(error)) {
+					logWatchDebug(
+						'Invalidation processing interrupted by watch abort signal; scheduling rerun'
+					);
+					this.emitter.removeListenersForCurrentRun();
+					this.run();
+					return;
+				}
 				this.invalidatedIds.clear();
+				logWatchDebug('Invalidation processing failed', {
+					error: error instanceof Error ? error.message : String(error)
+				});
 				await this.emitter.emit('event', {
 					code: 'ERROR',
 					error,
@@ -122,27 +229,7 @@ export class Watcher {
 					code: 'END'
 				});
 			}
-		}, this.buildDelay);
-	}
-
-	private async run(): Promise<void> {
-		this.running = true;
-		await this.emitter.emit('event', {
-			code: 'START'
-		});
-
-		for (const task of this.tasks) {
-			await task.run();
-		}
-
-		this.running = false;
-		await this.emitter.emit('event', {
-			code: 'END'
-		});
-		if (this.rerun) {
-			this.rerun = false;
-			this.invalidate();
-		}
+		})();
 	}
 }
 
@@ -183,6 +270,10 @@ export class Task {
 		});
 	}
 
+	getInputDescription(): MergedRollupOptions['input'] {
+		return this.options.input;
+	}
+
 	close(): void {
 		this.closed = true;
 		this.fileWatcher.close();
@@ -190,6 +281,9 @@ export class Task {
 
 	abort(): void {
 		if (!this.abortCurrentRunReject) return;
+		logWatchDebug('Task abort requested', {
+			input: this.getInputDescription()
+		});
 		const reject = this.abortCurrentRunReject;
 		this.abortCurrentRunReject = null;
 		reject();
@@ -208,8 +302,13 @@ export class Task {
 		this.watchOptions.onInvalidate?.(id);
 	}
 
-	async run(): Promise<void> {
+	async run(runSignal: WatchRunSignal): Promise<void> {
+		runSignal.throwIfAborted();
 		if (!this.invalidated) return;
+		const inputDescription = this.getInputDescription();
+		logWatchDebug('Task run started', {
+			input: inputDescription
+		});
 		this.invalidated = false;
 
 		const options = {
@@ -226,20 +325,44 @@ export class Task {
 		});
 		let result: RollupBuild | null = null;
 		const abortError = new WatchAbortError();
+		let removeAbortListener: (() => void) | undefined;
 		const abortPromise = new Promise<RollupBuild>((_, reject) => {
-			this.abortCurrentRunReject = () => reject(abortError);
+			this.abortCurrentRunReject = () => {
+				logWatchDebug('Abort promise rejected for task', {
+					input: inputDescription
+				});
+				reject(abortError);
+			};
+			removeAbortListener = runSignal.onAbort(() => reject(abortError));
 		});
-		const buildPromise = rollupInternal(options, this.watcher.emitter);
+		logWatchDebug('Starting rollupInternal build', {
+			input: inputDescription
+		});
+		const buildPromise = rollupInternal(options, this.watcher.emitter, runSignal);
 
 		try {
 			result = await Promise.race([buildPromise, abortPromise]);
+			runSignal.throwIfAborted();
+			logWatchDebug('Task build completed', {
+				input: inputDescription
+			});
 			if (this.closed) {
+				logWatchDebug('Task closed after build', {
+					input: inputDescription
+				});
 				return;
 			}
 			this.updateWatchedFiles(result);
+			runSignal.throwIfAborted();
 			if (!this.skipWrite) {
+				logWatchDebug('Task starting write phase', {
+					input: inputDescription
+				});
 				await Promise.all(this.outputs.map(output => result!.write(output)));
 				if (this.closed) {
+					logWatchDebug('Task closed during write phase', {
+						input: inputDescription
+					});
 					return;
 				}
 				this.updateWatchedFiles(result!);
@@ -252,7 +375,11 @@ export class Task {
 				result
 			});
 		} catch (error: any) {
-			if (error === abortError) {
+			if (isWatchAbortError(error)) {
+				logWatchDebug('Task run aborted before completion', {
+					input: inputDescription
+				});
+				this.invalidated = true;
 				buildPromise
 					.then(completedResult => completedResult.close().catch(() => {}))
 					.catch(() => {});
@@ -274,7 +401,16 @@ export class Task {
 				result
 			});
 		} finally {
+			if (removeAbortListener) {
+				logWatchDebug('Removing abort listener for task', {
+					input: inputDescription
+				});
+				removeAbortListener();
+			}
 			this.abortCurrentRunReject = null;
+			logWatchDebug('Task run finished', {
+				input: inputDescription
+			});
 		}
 	}
 
