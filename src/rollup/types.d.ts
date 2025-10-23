@@ -1078,7 +1078,9 @@ export type RollupWatcher = AwaitingEventEmitter<{
 	close: () => void;
 	event: (event: RollupWatcherEvent) => void;
 	restart: () => void;
-}>;
+}> & {
+	abortCurrentRun(): void;
+};
 
 export function watch(config: RollupWatchOptions | RollupWatchOptions[]): RollupWatcher;
 

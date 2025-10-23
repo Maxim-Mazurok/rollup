@@ -31,6 +31,13 @@ const eventsRewrites: Record<ChangeEvent, Record<ChangeEvent, ChangeEvent | 'bug
 	}
 };
 
+class WatchAbortError extends Error {
+	constructor() {
+		super('Watch build aborted due to invalidation');
+		this.name = 'WatchAbortError';
+	}
+}
+
 export class Watcher {
 	readonly emitter: RollupWatcher;
 
@@ -45,6 +52,7 @@ export class Watcher {
 	constructor(optionsList: readonly MergedRollupOptions[], emitter: RollupWatcher) {
 		this.emitter = emitter;
 		emitter.close = this.close.bind(this);
+		emitter.abortCurrentRun = this.abortCurrentRun.bind(this);
 		this.tasks = optionsList.map(options => new Task(this, options));
 		for (const { watch } of optionsList) {
 			if (watch && typeof watch.buildDelay === 'number') {
@@ -63,6 +71,13 @@ export class Watcher {
 		}
 		await this.emitter.emit('close');
 		this.emitter.removeAllListeners();
+	}
+
+	private abortCurrentRun(): void {
+		if (!this.running) return;
+		for (const task of this.tasks) {
+			task.abort();
+		}
 	}
 
 	invalidate(file?: { event: ChangeEvent; id: string }): void {
@@ -136,6 +151,7 @@ export class Task {
 	watchFiles: string[] = [];
 
 	private closed = false;
+	private abortCurrentRunReject: (() => void) | null = null;
 	private readonly fileWatcher: FileWatcher;
 	private filter: (id: string) => boolean;
 	private invalidated = true;
@@ -172,6 +188,13 @@ export class Task {
 		this.fileWatcher.close();
 	}
 
+	abort(): void {
+		if (!this.abortCurrentRunReject) return;
+		const reject = this.abortCurrentRunReject;
+		this.abortCurrentRunReject = null;
+		reject();
+	}
+
 	invalidate(id: string, details: { event: ChangeEvent; isTransformDependency?: boolean }): void {
 		this.invalidated = true;
 		if (details.isTransformDependency) {
@@ -202,9 +225,14 @@ export class Task {
 			output: this.outputFiles
 		});
 		let result: RollupBuild | null = null;
+		const abortError = new WatchAbortError();
+		const abortPromise = new Promise<RollupBuild>((_, reject) => {
+			this.abortCurrentRunReject = () => reject(abortError);
+		});
+		const buildPromise = rollupInternal(options, this.watcher.emitter);
 
 		try {
-			result = await rollupInternal(options, this.watcher.emitter);
+			result = await Promise.race([buildPromise, abortPromise]);
 			if (this.closed) {
 				return;
 			}
@@ -224,6 +252,12 @@ export class Task {
 				result
 			});
 		} catch (error: any) {
+			if (error === abortError) {
+				buildPromise
+					.then(completedResult => completedResult.close().catch(() => {}))
+					.catch(() => {});
+				return;
+			}
 			if (!this.closed) {
 				if (Array.isArray(error.watchFiles)) {
 					for (const id of error.watchFiles) {
@@ -239,6 +273,8 @@ export class Task {
 				error,
 				result
 			});
+		} finally {
+			this.abortCurrentRunReject = null;
 		}
 	}
 
